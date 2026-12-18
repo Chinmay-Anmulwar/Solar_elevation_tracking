@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "motor_control.c" "azimuth_tracker.c" "tracker_console.c" "solar_calc.c" "gps.c" "main.c"
+    SRCS "motor_control.c" "azimuth_tracker.c" "elevation_tracker.c" "tracker_console.c" "solar_calc.c" "gps.c" "main.c"
         
         
         

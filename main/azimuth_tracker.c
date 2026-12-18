@@ -1,4 +1,5 @@
 #include "azimuth_tracker.h"
+#include "tracker_axis.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -17,6 +18,8 @@ typedef struct {
     azimuth_tracker_config_t config;
     azimuth_tracker_mode_t mode;
     bool initialized;
+    const tracker_axis_t *axis;
+    bool axis_selected;
     bool tracking_enabled;
     bool reference_valid;
     bool initial_alignment_pending;
@@ -41,7 +44,18 @@ typedef struct {
     azimuth_tracker_bench_config_t bench;
 } az_tracker_state_t;
 
-static az_tracker_state_t s_tracker;
+static double azimuth_target(const solar_data_t *solar)
+{
+    return solar->azimuth_angle;
+}
+
+static const tracker_axis_t azimuth_axis = {
+    .name = "AZIMUTH", .nvs_namespace = "az_tracker", .max_deg = 360.0,
+    .reference_hint = "enter tracker-reference <actual_deg> CONFIRM_PHYSICAL_REFERENCE",
+    .target = azimuth_target,
+};
+
+static az_tracker_state_t s_tracker = {.axis = &azimuth_axis};
 static void account_completed_motor_pulses(void);
 static bool gps_is_usable(const gps_data_t *gps);
 static const char *enable_mode_text(const motor_control_status_t *motor);
@@ -99,10 +113,10 @@ static uint32_t direction_record(int default_level, int observed_level)
         (uint32_t)observed_level;
 }
 
-static esp_err_t save_direction(bool clear)
+static esp_err_t save_direction(bool clear, const tracker_axis_t *axis)
 {
     nvs_handle_t handle;
-    esp_err_t err = nvs_open("az_tracker", NVS_READWRITE, &handle);
+    esp_err_t err = nvs_open(axis->nvs_namespace, NVS_READWRITE, &handle);
     if (err != ESP_OK) return err;
     if (clear) {
         err = nvs_erase_key(handle, "direction");
@@ -117,20 +131,21 @@ static esp_err_t save_direction(bool clear)
     return err;
 }
 
-static bool restore_direction(motor_control_config_t *motor)
+static bool restore_direction(motor_control_config_t *motor, const tracker_axis_t *axis)
 {
     /* Never erase a shared NVS partition on an initialization error. */
     esp_err_t err = nvs_flash_init();
     nvs_handle_t handle;
     uint32_t record = 0;
-    if (err == ESP_OK) err = nvs_open("az_tracker", NVS_READONLY, &handle);
+    if (err == ESP_OK) err = nvs_open(axis->nvs_namespace, NVS_READONLY, &handle);
     if (err == ESP_OK) {
         err = nvs_get_u32(handle, "direction", &record);
         nvs_close(handle);
     }
     const int level = (int)(record & 1U);
     if (err != ESP_OK || record != direction_record(motor->direction_positive_level, level)) {
-        printf("[AZ TRACKER] Direction calibration unavailable (%s). Reference arms for jog only.\n",
+        printf("[%s] Direction calibration unavailable (%s). Reference arms for jog only.\n",
+               axis->name,
                err == ESP_OK ? "configuration mismatch" : esp_err_to_name(err));
         return false;
     }
@@ -142,13 +157,14 @@ bool azimuth_tracker_init(const azimuth_tracker_config_t *config)
 {
     if (s_tracker.initialized || !config_is_valid(config)) return false;
     motor_control_config_t motor = config->motor_config;
-    const bool calibrated = restore_direction(&motor);
+    const bool calibrated = restore_direction(&motor, &azimuth_axis);
     const esp_err_t err = motor_control_init(&motor);
     if (err != ESP_OK) {
         printf("[AZ TRACKER] Physical RMT initialization failed: %s.\n", esp_err_to_name(err));
         return false;
     }
     memset(&s_tracker, 0, sizeof(s_tracker));
+    s_tracker.axis = &azimuth_axis;
     s_tracker.config = *config;
     s_tracker.mode = AZ_TRACKER_MODE_BENCH;
     s_tracker.initialized = true;
@@ -164,7 +180,7 @@ bool azimuth_tracker_init(const azimuth_tracker_config_t *config)
         .motor_config = motor,
         .direction_mapping_verified = calibrated,
     };
-    if (calibrated) printf("[AZ TRACKER] Direction restored: positive DIR=%d. Confirming a reference will start tracking.\n",
+    if (calibrated) printf("[AZ TRACKER] Azimuth direction restored: positive DIR=%d. tracker-reference will start azimuth tracking.\n",
                            motor.direction_positive_level);
     printf("[AZ TRACKER] Mode: PHYSICAL (BENCH) | RMT initialized on STEP GPIO18 / DIR GPIO19.\n");
     printf("[AZ TRACKER] Motor: DISARMED | tracking: DISABLED | reference: REQUIRED.\n");
@@ -201,6 +217,7 @@ static bool bench_config_is_valid(const azimuth_tracker_bench_config_t *a)
 bool azimuth_tracker_enter_bench(const azimuth_tracker_bench_config_t *authorization)
 {
     if (!s_tracker.initialized || s_tracker.tracking_enabled ||
+        (authorization && authorization->physical_max_azimuth_deg > s_tracker.axis->max_deg) ||
         s_tracker.plan_active || s_tracker.segment_active ||
         !bench_config_is_valid(authorization)) {
         printf("[AZ TRACKER] Configuration denied: stop motion first; check reference, travel range and motion limits.\n");
@@ -222,6 +239,7 @@ bool azimuth_tracker_enter_bench(const azimuth_tracker_bench_config_t *authoriza
     }
 
     s_tracker.bench = *authorization;
+    s_tracker.axis_selected = true;
     s_tracker.bench.direction_mapping_verified = false;
     s_tracker.mode = AZ_TRACKER_MODE_BENCH;
     s_tracker.position_deg = authorization->manual_reference_deg;
@@ -253,7 +271,7 @@ static void print_arm_readiness(const motor_control_status_t *motor, esp_err_t s
         {s_tracker.initialized, "initialized == true", "inspect the startup initialization error"},
         {s_tracker.mode == AZ_TRACKER_MODE_BENCH, "mode == PHYSICAL (BENCH)", "physical tracker initialization must succeed"},
         {s_tracker.bench_ready, "bench_ready == true", "physical motor configuration must succeed"},
-        {s_tracker.reference_valid, "reference_valid == true", "enter tracker-reference <actual_output_deg> CONFIRM_PHYSICAL_REFERENCE"},
+        {s_tracker.reference_valid, "reference_valid == true", s_tracker.axis->reference_hint},
         {!s_tracker.tracking_enabled, "tracking_enabled == false", "use tracker-stop before arming"},
     };
     printf("[AZ ARM] Tracker gates (each FAIL independently prevents arming):\n");
@@ -329,7 +347,7 @@ bool azimuth_tracker_confirm_direction_mapping(bool operator_confirmed)
         printf("[AZ TRACKER] Direction confirmation denied: motor must be idle and not faulted.\n");
         return false;
     }
-    const esp_err_t err = save_direction(false);
+    const esp_err_t err = save_direction(false, s_tracker.axis);
     if (err != ESP_OK) {
         printf("[AZ TRACKER] Direction save failed: %s. Check NVS before retrying.\n", esp_err_to_name(err));
         return false;
@@ -337,6 +355,18 @@ bool azimuth_tracker_confirm_direction_mapping(bool operator_confirmed)
     s_tracker.bench.direction_mapping_verified = true;
     printf("[AZ TRACKER] Direction saved in NVS. Use tracker-track-start for this session. Future references start tracking.\n");
     return true;
+}
+
+bool tracker_axis_clear_direction(const tracker_axis_t *axis)
+{
+    if (axis == s_tracker.axis) return azimuth_tracker_clear_direction();
+    if (!s_tracker.initialized || s_tracker.axis_selected) {
+        printf("[TRACKER] Restart before clearing another axis.\n");
+        return false;
+    }
+    const esp_err_t err = save_direction(true, axis);
+    printf("[%s] Clear stored direction: %s\n", axis->name, esp_err_to_name(err));
+    return err == ESP_OK;
 }
 
 bool azimuth_tracker_clear_direction(void)
@@ -351,7 +381,7 @@ bool azimuth_tracker_clear_direction(void)
     s_tracker.bench.direction_mapping_verified = false;
     s_tracker.direction_test_jog_completed = false;
     s_tracker.reference_valid = false;
-    const esp_err_t err = save_direction(true);
+    const esp_err_t err = save_direction(true, s_tracker.axis);
     if (err != ESP_OK) {
         printf("[AZ TRACKER] NVS clear failed: %s. Prior direction may return after reboot.\n", esp_err_to_name(err));
         return false;
@@ -360,7 +390,7 @@ bool azimuth_tracker_clear_direction(void)
     return true;
 }
 
-bool azimuth_tracker_confirm_manual_reference(double angle_deg, bool operator_confirmed)
+bool tracker_axis_confirm_reference(const tracker_axis_t *axis, double angle_deg, bool operator_confirmed)
 {
     if (!operator_confirmed || !isfinite(angle_deg) ||
         !s_tracker.initialized || s_tracker.plan_active || s_tracker.segment_active ||
@@ -375,11 +405,36 @@ bool azimuth_tracker_confirm_manual_reference(double angle_deg, bool operator_co
         printf("[AZ TRACKER] Reference confirmation denied: motor must be idle and DISARMED.\n");
         return false;
     }
+    if (s_tracker.axis_selected && axis != s_tracker.axis) {
+        printf("[TRACKER] Single motor already assigned this boot. Stop and restart before changing axes.\n");
+        return false;
+    }
+    if (axis != s_tracker.axis) {
+        if (angle_deg < 0.0 || angle_deg > axis->max_deg) {
+            printf("[%s] Reference must be within 0..%.1f degrees.\n", axis->name, axis->max_deg);
+            return false;
+        }
+        motor_control_config_t motor = s_tracker.config.motor_config;
+        const bool verified = restore_direction(&motor, axis);
+        const esp_err_t err = motor_control_reconfigure(&motor);
+        if (err != ESP_OK) {
+            printf("[%s] Motor configuration failed: %s.\n", axis->name, esp_err_to_name(err));
+            return false;
+        }
+        s_tracker.axis = axis;
+        s_tracker.bench.motor_config = motor;
+        s_tracker.bench.direction_mapping_verified = verified;
+        s_tracker.direction_test_jog_completed = false;
+        s_tracker.bench.physical_min_azimuth_deg = 0.0;
+        s_tracker.bench.physical_max_azimuth_deg = axis->max_deg;
+    }
     if (angle_deg < s_tracker.bench.physical_min_azimuth_deg ||
         angle_deg > s_tracker.bench.physical_max_azimuth_deg) {
         printf("[AZ TRACKER] Reference confirmation denied: angle is outside configured travel limits.\n");
         return false;
     }
+    s_tracker.axis_selected = true;
+    printf("[TRACKER] Selected axis: %s.\n", axis->name);
     s_tracker.position_deg = angle_deg;
     s_tracker.bench.manual_reference_deg = angle_deg;
     s_tracker.reference_valid = true;
@@ -403,6 +458,11 @@ bool azimuth_tracker_confirm_manual_reference(double angle_deg, bool operator_co
         return false;
     }
     return true;
+}
+
+bool azimuth_tracker_confirm_manual_reference(double angle_deg, bool operator_confirmed)
+{
+    return tracker_axis_confirm_reference(&azimuth_axis, angle_deg, operator_confirmed);
 }
 
 bool azimuth_tracker_clear_motor_fault(void)
@@ -472,6 +532,8 @@ void azimuth_tracker_print_status(const gps_data_t *gps)
     const esp_err_t motor_err = motor_control_get_status(&motor);
     const bool gps_ok = gps_is_usable(gps);
     printf("\n========== OPERATOR STATUS ==========\n");
+    printf("Motor axis            : %s\n", !s_tracker.axis_selected ? "unassigned (azimuth defaults)" :
+           s_tracker.axis->name);
     printf("Mode / tracking        : %s / %s\n",
            s_tracker.mode == AZ_TRACKER_MODE_BENCH ? "PHYSICAL (BENCH)" : "UNINITIALIZED",
            s_tracker.tracking_enabled ? "ENABLED" : "DISABLED");
@@ -544,7 +606,9 @@ void azimuth_tracker_print_preview(const gps_data_t *gps)
         printf("[AZ PREVIEW] Physical reference is missing; enter it before calculating a movement.\n");
         return;
     }
-    const double error = solar.azimuth_angle - s_tracker.position_deg;
+    const double target = s_tracker.axis->target(&solar);
+    printf("[PREVIEW] %s target %.4f deg\n", s_tracker.axis->name, target);
+    const double error = target - s_tracker.position_deg;
     const double raw_pulses = error * (double)s_tracker.config.pulses_per_output_revolution / 360.0;
     if (!isfinite(raw_pulses) || fabs(raw_pulses) > (double)INT32_MAX) {
         printf("[AZ PREVIEW] Invalid/overflowing pulse estimate; no movement planned.\n");
@@ -834,7 +898,7 @@ static void print_tracking_diagnostics(const gps_data_t *gps, uint16_t ist_minut
         case MOTOR_STATE_FAULT: motor_state = "FAULT"; break;
         default: break;
     }
-    printf("\n========== AZIMUTH TRACKER ==========\n");
+    printf("\n========== %s TRACKER ==========\n", s_tracker.axis->name);
     printf("Mode                  : %s\n", mode);
     printf("GPS Fix / Fresh       : %s / %s\n", gps->fix_valid ? "VALID" : "INVALID",
            gps->data_fresh ? "YES" : "NO");
@@ -938,14 +1002,14 @@ void azimuth_tracker_process(const gps_data_t *gps)
         printf("[AZ TRACKER] PAUSED: solar calculation rejected GPS date/time/location.\n");
         return;
     }
-    s_tracker.target_deg = solar.azimuth_angle;
+    s_tracker.target_deg = s_tracker.axis->target(&solar);
     s_tracker.target_valid = true;
 
-    const double error = solar.azimuth_angle - s_tracker.position_deg;
+    const double error = s_tracker.target_deg - s_tracker.position_deg;
     int32_t signed_pulses = 0;
     double exact_signed_pulses = 0.0;
     double destination = s_tracker.position_deg;
-    const bool plan_ok = make_plan(solar.azimuth_angle, &signed_pulses,
+    const bool plan_ok = make_plan(s_tracker.target_deg, &signed_pulses,
                                   &exact_signed_pulses, &destination,
                                   s_tracker.initial_alignment_pending);
 

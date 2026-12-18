@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "azimuth_tracker.h"
+#include "elevation_tracker.h"
 #include "driver/uart_vfs.h"
 #include "esp_console.h"
 #include "esp_log.h"
@@ -22,6 +23,7 @@ typedef enum {
     CMD_PREVIEW,
     CMD_BENCH_ENTER,
     CMD_REFERENCE,
+    CMD_ELEVATION_REFERENCE,
     CMD_JOG,
     CMD_ARM,
     CMD_DISARM,
@@ -29,6 +31,7 @@ typedef enum {
     CMD_TRACK_STOP,
     CMD_DIRECTION_CONFIRM,
     CMD_DIRECTION_CLEAR,
+    CMD_ELEVATION_CLEAR,
     CMD_FAULT_CLEAR,
 } tracker_command_kind_t;
 
@@ -103,10 +106,11 @@ static int cmd_bench_enter(int argc, char **argv)
 
 static int cmd_reference(int argc, char **argv)
 {
-    tracker_command_t cmd = {.kind = CMD_REFERENCE};
+    tracker_command_t cmd = {.kind = strcmp(argv[0], "elevation-reference") == 0 ?
+        CMD_ELEVATION_REFERENCE : CMD_REFERENCE};
     if (argc != 3 || !parse_double_arg(argv[1], &cmd.value[0]) ||
         strcmp(argv[2], "CONFIRM_PHYSICAL_REFERENCE") != 0) {
-        printf("Usage: tracker-reference <angle_deg> CONFIRM_PHYSICAL_REFERENCE\n");
+        printf("Usage: %s <angle_deg> CONFIRM_PHYSICAL_REFERENCE\n", argv[0]);
         return 2;
     }
     return enqueue_command(&cmd);
@@ -141,7 +145,8 @@ static int cmd_track_stop(int argc, char **argv) { return cmd_simple(argc, argv,
 
 static int cmd_direction_clear(int argc, char **argv)
 {
-    return cmd_simple(argc, argv, CMD_DIRECTION_CLEAR, "direction-clear");
+    return cmd_simple(argc, argv, strcmp(argv[0], "elevation-direction-clear") == 0 ?
+                      CMD_ELEVATION_CLEAR : CMD_DIRECTION_CLEAR, "direction-clear");
 }
 
 static int cmd_direction_confirm(int argc, char **argv)
@@ -168,13 +173,15 @@ static const esp_console_cmd_t s_console_commands[] = {
     {.command = "tracker-status", .help = "Display GPS, tracker and motor status", .func = cmd_status},
     {.command = "tracker-preview", .help = "Show current SPA azimuth and proposed direct move", .func = cmd_preview},
     {.command = "tracker-bench-enter", .help = "Optional physical configuration: reference, speed, limits, direction; motor must be disarmed", .func = cmd_bench_enter},
-    {.command = "tracker-reference", .help = "Arm and start motion if calibrated: <deg> CONFIRM_PHYSICAL_REFERENCE", .func = cmd_reference},
+    {.command = "tracker-reference", .help = "Azimuth: arm and track if calibrated: <deg> CONFIRM_PHYSICAL_REFERENCE", .func = cmd_reference},
+    {.command = "elevation-reference", .help = "Elevation on same motor: <degrees above horizontal> CONFIRM_PHYSICAL_REFERENCE", .func = cmd_reference},
     {.command = "tracker-jog", .help = "Supervised unloaded relative jog, limited to +/-1 degree", .func = cmd_jog},
     {.command = "tracker-arm", .help = "Explicitly arm the verified driver enable", .func = cmd_arm},
     {.command = "tracker-disarm", .help = "Software stop and disarm", .func = cmd_disarm},
     {.command = "tracker-track-start", .help = "Explicitly start 7-minute tracking", .func = cmd_track_start},
     {.command = "tracker-direction-confirm", .help = "Save observed gearbox direction in NVS after unloaded jog", .func = cmd_direction_confirm},
     {.command = "tracker-direction-clear", .help = "Forget saved direction and reference while disarmed", .func = cmd_direction_clear},
+    {.command = "elevation-direction-clear", .help = "Forget elevation calibration before referencing after rewiring", .func = cmd_direction_clear},
     {.command = "tracker-stop", .help = "Stop tracking and cancel queued/active RMT motion", .func = cmd_track_stop},
     {.command = "tracker-fault-clear", .help = "Clear fault after inspecting the cause", .func = cmd_fault_clear},
 };
@@ -218,7 +225,7 @@ bool tracker_console_init(void)
         ESP_LOGE(TAG, "UART REPL start failed: %s", esp_err_to_name(err));
         return false;
     }
-    printf("[CONSOLE] DISARMED. With saved direction, tracker-reference arms and starts physical tracking immediately. Otherwise it arms for jog only.\n");
+    printf("[CONSOLE] DISARMED. One motor: tracker-reference (azimuth) or elevation-reference (elevation). Saved direction starts tracking immediately. Otherwise jog only.\n");
     printf("[CONSOLE] ENA_UNCONNECTED means the DM542 remains default-enabled; software disarm does not remove motor power.\n");
     return true;
 }
@@ -256,6 +263,9 @@ void tracker_console_process(const gps_data_t *gps)
         case CMD_REFERENCE:
             (void)azimuth_tracker_confirm_manual_reference(cmd.value[0], true);
             break;
+        case CMD_ELEVATION_REFERENCE:
+            (void)elevation_tracker_confirm_manual_reference(cmd.value[0], true);
+            break;
         case CMD_JOG:
             (void)azimuth_tracker_manual_jog(cmd.value[0], true);
             break;
@@ -278,6 +288,9 @@ void tracker_console_process(const gps_data_t *gps)
             break;
         case CMD_DIRECTION_CLEAR:
             (void)azimuth_tracker_clear_direction();
+            break;
+        case CMD_ELEVATION_CLEAR:
+            (void)elevation_tracker_clear_direction();
             break;
         case CMD_FAULT_CLEAR:
             (void)azimuth_tracker_set_enabled(false);
